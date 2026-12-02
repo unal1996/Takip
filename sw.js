@@ -2,7 +2,7 @@
    Uygulama dosyalarını önbelleğe alır; internet olmadan açılmasını sağlar.
    Öğrenci verileri burada DEĞİL, tarayıcının IndexedDB veri tabanında durur.
    Uygulamayı güncellediğinizde aşağıdaki sürüm numarasını artırın. */
-const CACHE = 'ogretmen-takip-v1.1.0';
+const CACHE = 'ogretmen-takip-v1.3.0';
 const ASSETS = [
   './',
   './index.html',

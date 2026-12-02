@@ -4,9 +4,9 @@
 'use strict';
 (function () {
 
-var APP_VERSION = '1.1.0';
+var APP_VERSION = '1.3.0';
 var DB_NAME = 'ogretmenTakipDB';
-var DB_VERSION = 2;
+var DB_VERSION = 3;
 var FORMAT = 'ogretmen-takip-yedek';
 var NONE = '—'; // —
 
@@ -53,10 +53,13 @@ var NOTE_TYPES = {
     tpl: 'Görüşme şekli (yüz yüze / telefon): \nGörüşülen veli: \n\nGörüşülen konular:\n\n\nVelinin görüşleri:\n\n\nAlınan kararlar:\n' },
   tutanak: { label: 'Tutanak', print: 'TUTANAK',
     tpl: 'Olayın yeri ve saati: \n\nOlay:\n\n\nYapılan işlem:\n\n\nSonuç / Karar:\n\nİşbu tutanak tarafımızca düzenlenip imza altına alınmıştır.' },
+  mektup: { label: 'Mektup / belge', print: 'MEKTUP / BELGE', tpl: '' },
   rapor: { label: 'Rapor / değerlendirme', print: 'ÖĞRENCİ DEĞERLENDİRME RAPORU',
     tpl: 'Akademik durum:\n\n\nSosyal ve duygusal durum:\n\n\nGüçlü yönleri:\n\n\nGeliştirilmesi gereken yönleri:\n\n\nÖneriler:\n' }
 };
-var NOTE_ORDER = ['gorus', 'gozlem', 'veli', 'tutanak', 'rapor'];
+var NOTE_ORDER = ['gorus', 'gozlem', 'veli', 'tutanak', 'mektup', 'rapor'];
+var MAX_PHOTOS = 12;      // bir kayda en fazla fotoğraf
+var PHOTO_MAX_SIDE = 2000; // yazı okunabilsin diye uzun kenar en fazla 2000 piksel
 
 /* ---------- Ders programı ---------- */
 var DAY_NAMES = ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi', 'Pazar'];
@@ -105,9 +108,9 @@ function uid(p) {
 var db = null;
 var S = {
   tab: 'gun', classId: null, date: today(), critId: null, histCount: 20,
-  editClassId: null, profileId: null,
+  editClassId: null, profileId: null, repClassId: null, repType: 'all', repCount: 30,
   classes: [], students: [], criteria: [], marks: new Map(),
-  notes: [], schedule: defaultSchedule(), info: {},
+  notes: [], photos: [], schedule: defaultSchedule(), info: {},
   lastBackup: null, seeded: false, updateReady: false
 };
 
@@ -162,6 +165,7 @@ function openDB() {
       }
       if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'key' });
       if (!d.objectStoreNames.contains('notes')) d.createObjectStore('notes', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('photos')) d.createObjectStore('photos', { keyPath: 'id' });
     };
     r.onsuccess = function () { res(r.result); };
     r.onerror = function () { rej(r.error || new Error('Veri tabanı açılamadı.')); };
@@ -190,11 +194,12 @@ function enqueue(fn) { var p = queue.then(fn); queue = p.catch(function () {}); 
 function putRecord(store, rec) { return enqueue(function () { return run([store], 'readwrite', function (t) { t.objectStore(store).put(rec); }); }); }
 
 function loadAll() {
-  return Promise.all([getAll('classes'), getAll('students'), getAll('marks'), getAll('meta'), getAll('notes')]).then(function (r) {
+  return Promise.all([getAll('classes'), getAll('students'), getAll('marks'), getAll('meta'), getAll('notes'), getAll('photos')]).then(function (r) {
     S.classes = r[0]; sortClasses();
     S.students = r[1];
     S.marks = new Map(r[2].map(function (m) { return [m.key, m]; }));
     S.notes = r[4] || [];
+    S.photos = r[5] || [];
     var meta = {};
     r[3].forEach(function (x) { meta[x.key] = x.value; });
     S.criteria = meta.criteria || [];
@@ -314,6 +319,87 @@ function notesOf(sid) {
 }
 function noteType(t) { return NOTE_TYPES[t] || NOTE_TYPES.gorus; }
 function nl2br(s) { return esc(s).replace(/\n/g, '<br>'); }
+
+/* ---------- Fotoğraflar (mektup, belge vb.) ----------
+   Fotoğraflar küçültülüp JPEG olarak cihazdaki veri tabanında saklanır. */
+var photoUrls = new Map();
+function photosOf(noteId) {
+  return S.photos.filter(function (p) { return p.noteId === noteId; }).sort(function (a, b) { return String(a.created).localeCompare(String(b.created)); });
+}
+function photoUrl(p) {
+  var u = photoUrls.get(p.id);
+  if (!u) { u = URL.createObjectURL(p.blob); photoUrls.set(p.id, u); }
+  return u;
+}
+function forgetPhotoUrl(id) { var u = photoUrls.get(id); if (u) { URL.revokeObjectURL(u); photoUrls.delete(id); } }
+function loadImage(blob) {
+  return new Promise(function (res, rej) {
+    var url = URL.createObjectURL(blob), img = new Image();
+    img.onload = function () { res({ img: img, url: url }); };
+    img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('Resim açılamadı (desteklenmeyen biçim olabilir).')); };
+    img.src = url;
+  });
+}
+function canvasBlob(cv) {
+  return new Promise(function (res, rej) {
+    cv.toBlob(function (b) { if (b) res(b); else rej(new Error('Resim kaydedilemedi.')); }, 'image/jpeg', 0.8);
+  });
+}
+/* Resmi küçült (ve istenirse 90° döndür), JPEG'e çevir */
+function processImage(blob, rotate) {
+  return loadImage(blob).then(function (o) {
+    var w = o.img.naturalWidth, h = o.img.naturalHeight;
+    var k = Math.min(1, PHOTO_MAX_SIDE / Math.max(w, h));
+    var tw = Math.round(w * k), th = Math.round(h * k);
+    var rot = rotate ? ((rotate % 360) + 360) % 360 : 0;
+    var cv = document.createElement('canvas');
+    cv.width = (rot === 90 || rot === 270) ? th : tw;
+    cv.height = (rot === 90 || rot === 270) ? tw : th;
+    var g = cv.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+    g.translate(cv.width / 2, cv.height / 2);
+    g.rotate(rot * Math.PI / 180);
+    g.drawImage(o.img, -tw / 2, -th / 2, tw, th);
+    URL.revokeObjectURL(o.url);
+    return canvasBlob(cv).then(function (b) { return { blob: b, w: cv.width, h: cv.height }; });
+  });
+}
+function makePhotoRecords(files, note) {
+  var list = Array.prototype.slice.call(files || []).filter(function (f) { return f && /^image\//.test(f.type || 'image/'); });
+  var out = [], i = 0;
+  function next() {
+    if (i >= list.length) return Promise.resolve(out);
+    var f = list[i++];
+    return processImage(f, 0).then(function (r) {
+      out.push({ id: uid('p'), noteId: note.id, studentId: note.studentId, blob: r.blob, type: 'image/jpeg', w: r.w, h: r.h, created: new Date().toISOString() + '_' + pad(i) });
+      return next();
+    });
+  }
+  return next();
+}
+function blobToDataUrl(blob) {
+  return new Promise(function (res, rej) {
+    var r = new FileReader();
+    r.onload = function () { res(String(r.result)); };
+    r.onerror = function () { rej(r.error); };
+    r.readAsDataURL(blob);
+  });
+}
+function dataUrlToBlob(d) {
+  var m = /^data:(image\/[a-z+.\-]+);base64,(.*)$/i.exec(d);
+  if (!m) throw new Error('Fotoğraf verisi bozuk.');
+  var bin = atob(m[2]), arr = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: m[1] });
+}
+function thumbsHtml(noteId, printMode) {
+  var ps = photosOf(noteId);
+  if (!ps.length) return '';
+  if (printMode) return ps.map(function (p) { return '<div class="p-photo"><img src="' + photoUrl(p) + '" alt=""></div>'; }).join('');
+  return '<div class="thumbs">' + ps.map(function (p) {
+    return '<button class="thumb" data-action="viewPhoto" data-id="' + esc(p.id) + '" aria-label="Fotoğrafı büyüt"><img src="' + photoUrl(p) + '" alt="" loading="lazy"></button>';
+  }).join('') + '</div>';
+}
 function schoolYearStart() {
   var d = new Date(), y = d.getMonth() >= 8 ? d.getFullYear() : d.getFullYear() - 1;
   return y + '-09-01';
@@ -399,18 +485,20 @@ function signBlock(names) {
 }
 function fmtDot(s) { try { var d = parseYmd(s); return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear(); } catch (e) { return s; } }
 function noteParticipants(n) { return String(n.participants || '').split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean); }
-function noteHtml(n, st, standalone) {
+function noteHtml(n, st, standalone, withPhotos) {
   var T = noteType(n.type);
   var h = '';
   if (standalone) {
     h += printHeader(T.print, '');
     h += '<table class="p-info"><tr><th>Öğrencinin adı soyadı</th><td>' + esc(st.name) + '</td><th>Sınıfı / No</th><td>' + esc(className(st.classId)) + (st.no ? ' / ' + esc(st.no) : '') + '</td></tr>' +
       '<tr><th>Tarih</th><td>' + esc(fmtDot(n.date)) + '</td><th>Konu</th><td>' + esc(n.title || '—') + '</td></tr></table>';
-    h += '<div class="p-text">' + nl2br(n.text) + '</div>';
+    if (n.text) h += '<div class="p-text">' + nl2br(n.text) + '</div>';
     h += signBlock(noteParticipants(n));
+    if (photosOf(n.id).length) h += '<div class="p-photos"><h3>Ekler (' + photosOf(n.id).length + ' fotoğraf)</h3>' + thumbsHtml(n.id, true) + '</div>';
   } else {
     h += '<div class="p-note"><div class="p-notehead"><b>' + esc(T.label) + '</b> · ' + esc(fmtDot(n.date)) + (n.title ? ' · ' + esc(n.title) : '') + '</div>' +
-      '<div class="p-text">' + nl2br(n.text) + '</div></div>';
+      (n.text ? '<div class="p-text">' + nl2br(n.text) + '</div>' : '') +
+      (withPhotos ? thumbsHtml(n.id, true) : (photosOf(n.id).length ? '<div class="p-note-s">(' + photosOf(n.id).length + ' fotoğraf eki var)</div>' : '')) + '</div>';
   }
   return h;
 }
@@ -486,6 +574,8 @@ function fieldHtml(f) {
     }).join('') + '</select>';
   } else if (f.type === 'textarea') {
     ctl = '<textarea id="' + id + '" name="' + f.name + '" rows="' + (f.rows || 5) + '" placeholder="' + esc(f.placeholder || '') + '">' + esc(f.value || '') + '</textarea>';
+  } else if (f.type === 'photos') {
+    ctl = '<input id="' + id + '" name="' + f.name + '" type="file" accept="image/*" multiple>';
   } else if (f.type === 'date') {
     ctl = '<input id="' + id + '" name="' + f.name + '" type="date" value="' + esc(f.value || '') + '">';
   } else {
@@ -585,15 +675,17 @@ function viewProfil() {
   var notes = notesOf(st.id);
   h += '<div class="card"><h2>Görüş, tutanak ve raporlar</h2><div class="btnrow" style="justify-content:flex-start;margin-top:4px">' +
     NOTE_ORDER.map(function (k) { return '<button class="btn small" data-action="addNote" data-type="' + k + '" data-sid="' + esc(st.id) + '">+ ' + esc(NOTE_TYPES[k].label) + '</button>'; }).join('') + '</div>';
-  if (!notes.length) h += '<p class="muted small" style="margin-top:12px">Henüz yazılmış bir görüş, tutanak veya rapor yok. Yukarıdaki düğmelerle ekleyebilirsiniz; tutanak, veli görüşmesi ve rapor için hazır şablon gelir.</p>';
+  if (!notes.length) h += '<p class="muted small" style="margin-top:12px">Henüz yazılmış bir görüş, tutanak veya rapor yok. Yukarıdaki düğmelerle ekleyebilirsiniz; tutanak, veli görüşmesi ve rapor için hazır şablon gelir. Mektup, dilekçe gibi kâğıtların fotoğrafını \"Mektup / belge\" ile ekleyebilirsiniz.</p>';
   notes.forEach(function (n) {
     var T = noteType(n.type), txt = String(n.text || ''), long = txt.length > 280;
     h += '<div class="note"><div class="notehead"><span class="ntype t-' + esc(n.type) + '">' + esc(T.label) + '</span> <b>' + esc(fmtDot(n.date)) + '</b>' +
       (n.title ? ' · ' + esc(n.title) : '') + '</div>' +
-      '<div class="notebody">' + nl2br(long ? txt.slice(0, 280) + '…' : txt) + '</div>' +
+      (txt ? '<div class="notebody">' + nl2br(long ? txt.slice(0, 280) + '…' : txt) + '</div>' : '') +
+      thumbsHtml(n.id) +
       '<div class="btnrow" style="justify-content:flex-start;margin-top:6px">' +
       (long ? '<button class="btn small" data-action="viewNote" data-id="' + esc(n.id) + '">Tamamını oku</button>' : '') +
       '<button class="btn small" data-action="editNote" data-id="' + esc(n.id) + '">Düzenle</button>' +
+      '<label class="btn small filebtn">📷 Fotoğraf ekle<input type="file" accept="image/*" multiple data-change="addPhotos" data-id="' + esc(n.id) + '"></label>' +
       '<button class="btn small" data-action="printNote" data-id="' + esc(n.id) + '">🖨 Yazdır</button>' +
       '<button class="btn small" data-action="deleteNote" data-id="' + esc(n.id) + '">Sil</button></div></div>';
   });
@@ -682,6 +774,7 @@ function viewDuzenle() {
     if (!studs.length) h += '<p class="muted">' + esc(className(S.editClassId)) + ' sınıfında öğrenci yok.</p>';
     studs.forEach(function (s) {
       h += '<div class="row"><div class="grow"><span class="no">' + esc(s.no || '') + '</span> ' + esc(s.name) + (s.note ? ' <span class="muted small">· not var</span>' : '') + '</div>' +
+        '<button class="btn small" data-action="profile" data-sid="' + esc(s.id) + '">Profil</button>' +
         '<button class="btn small" data-action="editStudent" data-sid="' + esc(s.id) + '">Düzenle</button>' +
         '<button class="btn small" data-action="deleteStudent" data-sid="' + esc(s.id) + '">Sil</button></div>';
     });
@@ -704,7 +797,7 @@ function viewYedek() {
   var nm = S.marks.size;
   var h = '<div class="card"><h2>Verileriniz</h2><div class="statgrid">' +
     '<div class="stat"><b>' + S.classes.length + '</b>sınıf</div><div class="stat"><b>' + S.students.length + '</b>öğrenci</div>' +
-    '<div class="stat"><b>' + nm + '</b>işaretleme</div><div class="stat"><b>' + S.notes.length + '</b>görüş / tutanak</div></div>' +
+    '<div class="stat"><b>' + nm + '</b>işaretleme</div><div class="stat"><b>' + S.notes.length + '</b>görüş / tutanak</div><div class="stat"><b>' + S.photos.length + '</b>fotoğraf</div></div>' +
     '<p>Son yedek: <b>' + (S.lastBackup ? esc(fmtDateTime(S.lastBackup)) : 'hiç alınmadı') + '</b></p></div>';
 
   h += '<div class="card"><h2>Yedek al</h2><p>Tüm sınıf, öğrenci, işaretleme, görüş/tutanak ve ders programı verilerini tek bir JSON dosyası olarak telefona/tablete indirir (genellikle <b>İndirilenler</b> klasörü).</p>' +
@@ -767,6 +860,56 @@ function viewProgram() {
   return h;
 }
 
+function viewRapor() {
+  if (!S.classes.length) return emptyState('Henüz sınıf yok', 'Önce Düzenle sekmesinden sınıf ekleyin.', 'Düzenle sekmesine git', 'tab', 'data-tab="duzenle"');
+  if (!S.classes.some(function (c) { return c.id === S.repClassId; })) S.repClassId = S.classId;
+  var cid = S.repClassId, studs = studentsOf(cid);
+  var h = chips(S.classes, cid, 'selRepClass');
+
+  // 1) Yazdırılabilir raporlar
+  h += '<div class="card"><h2>🖨 ' + esc(className(cid)) + ' raporları</h2>' +
+    '<div class="repgrid">' +
+    '<button class="repbtn" data-action="printClass" data-id="' + esc(cid) + '"' + (studs.length ? '' : ' disabled') + '><b>Sınıf değerlendirme çizelgesi</b><span>Tüm öğrenciler tek tabloda, ölçüt başına başarı yüzdesi ve sınıf ortalaması</span></button>' +
+    '<button class="repbtn" data-action="printClassStudents" data-id="' + esc(cid) + '"' + (studs.length ? '' : ' disabled') + '><b>Tüm öğrenci raporları</b><span>Her öğrenci için ayrı sayfada gelişim raporu (grafik ve görüşlerle)</span></button>' +
+    '</div>' + (S.info && S.info.teacher ? '' : '<p class="muted small">İpucu: Raporlarda okul ve öğretmen adının çıkması için Düzenle → Rapor bilgileri bölümünü doldurun.</p>') + '</div>';
+
+  // 2) Öğrenci listesi
+  h += '<div class="card"><h2>Öğrenciler</h2>';
+  if (!studs.length) h += '<p class="muted">' + esc(className(cid)) + ' sınıfında öğrenci yok.</p>';
+  else {
+    var since = schoolYearStart();
+    studs.forEach(function (s2) {
+      var sum = studentSummary(s2.id, since, null), nc = notesOf(s2.id).length;
+      var g = rate(sum.total);
+      h += '<div class="row"><div class="grow"><span class="no">' + esc(s2.no || '') + '</span> <b>' + esc(s2.name) + '</b>' +
+        '<div class="muted small">Bu yıl başarı: ' + (g == null ? '—' : '<span class="' + (g >= 0.7 ? 'ok-t' : (g < 0.4 ? 'bad-t' : '')) + '">' + pct(g) + '</span>') +
+        ' · ' + nc + ' görüş/tutanak</div></div>' +
+        '<button class="btn small" data-action="profile" data-sid="' + esc(s2.id) + '">Profil</button>' +
+        '<button class="btn small" data-action="printStudent" data-sid="' + esc(s2.id) + '">🖨 Rapor</button></div>';
+    });
+  }
+  h += '</div>';
+
+  // 3) Tüm görüş ve tutanaklar
+  var ids = {}; studs.forEach(function (x) { ids[x.id] = true; });
+  var types = [{ id: 'all', name: 'Tümü' }].concat(NOTE_ORDER.map(function (k) { return { id: k, name: NOTE_TYPES[k].label }; }));
+  var list = S.notes.filter(function (n) { return ids[n.studentId] && (S.repType === 'all' || n.type === S.repType); })
+    .sort(function (a, b) { return (b.date || '').localeCompare(a.date || '') || String(b.created).localeCompare(String(a.created)); });
+  h += '<div class="card"><h2>' + esc(className(cid)) + ' · görüş, tutanak ve belgeler</h2>' + chips(types, S.repType, 'selRepType');
+  if (!list.length) h += '<p class="muted">Kayıt yok. Yeni kayıt eklemek için öğrencinin profilini açın.</p>';
+  list.slice(0, S.repCount).forEach(function (n) {
+    var st = studentById(n.studentId), txt = String(n.text || ''), pc = photosOf(n.id).length;
+    h += '<div class="row"><div class="grow"><span class="ntype t-' + esc(n.type) + '">' + esc(noteType(n.type).label) + '</span> <b>' + esc(fmtDot(n.date)) + '</b> · ' + esc(st ? st.name : '?') +
+      (n.title ? ' · ' + esc(n.title) : '') + (pc ? ' · 📷 ' + pc : '') +
+      (txt ? '<div class="muted small">' + esc(txt.length > 140 ? txt.slice(0, 140) + '…' : txt) + '</div>' : '') + '</div>' +
+      '<button class="btn small" data-action="viewNote" data-id="' + esc(n.id) + '">Aç</button>' +
+      '<button class="btn small" data-action="printNote" data-id="' + esc(n.id) + '">🖨</button></div>';
+  });
+  if (list.length > S.repCount) h += '<div class="btnrow" style="justify-content:center"><button class="btn" data-action="moreRep">Daha fazla göster (' + (list.length - S.repCount) + ')</button></div>';
+  h += '</div>';
+  return h;
+}
+
 /* ---------- Ana çizim ---------- */
 function render(keepScroll) {
   var view = $('#view');
@@ -777,7 +920,7 @@ function render(keepScroll) {
   var html;
   try {
     if (S.profileId) html = viewProfil();
-    else html = ({ gun: viewGun, gecmis: viewGecmis, program: viewProgram, duzenle: viewDuzenle, yedek: viewYedek }[S.tab] || viewGun)();
+    else html = ({ gun: viewGun, gecmis: viewGecmis, rapor: viewRapor, program: viewProgram, duzenle: viewDuzenle, yedek: viewYedek }[S.tab] || viewGun)();
   } catch (e) {
     html = '<div class="card"><h2>Ekran çizilemedi</h2><p>' + esc(e && e.message ? e.message : e) + '</p></div>';
   }
@@ -813,14 +956,26 @@ function renderBanner() {
 }
 
 /* ---------- Yedekleme ---------- */
+/* Yedek: fotoğraflar metin (base64) olarak dosyanın içine gömülür; bu yüzden işlem birkaç saniye sürebilir. */
 function buildBackup() {
   var marks = [];
   S.marks.forEach(function (m) { marks.push({ studentId: m.studentId, date: m.date, criterionId: m.criterionId, v: m.v, updated: m.updated }); });
-  return {
-    format: FORMAT, version: 2, app: APP_VERSION, exportedAt: new Date().toISOString(),
-    classes: S.classes, students: S.students, criteria: S.criteria, marks: marks,
-    notes: S.notes, schedule: S.schedule, info: S.info
-  };
+  var list = S.photos.slice(), photos = [], i = 0;
+  function next() {
+    if (i >= list.length) return Promise.resolve();
+    var p = list[i++];
+    return blobToDataUrl(p.blob).then(function (d) {
+      photos.push({ id: p.id, noteId: p.noteId, studentId: p.studentId, w: p.w, h: p.h, created: p.created, data: d });
+      return next();
+    });
+  }
+  return next().then(function () {
+    return {
+      format: FORMAT, version: 3, app: APP_VERSION, exportedAt: new Date().toISOString(),
+      classes: S.classes, students: S.students, criteria: S.criteria, marks: marks,
+      notes: S.notes, photos: photos, schedule: S.schedule, info: S.info
+    };
+  });
 }
 function backupFileName() {
   var d = new Date();
@@ -850,7 +1005,7 @@ function validateBackup(o) {
   function fail(m) { if (errs.length < 8) errs.push(m); }
   if (!o || typeof o !== 'object' || Array.isArray(o)) return { ok: false, errors: ['Dosya içeriği bir yedek değil.'] };
   if (o.format !== FORMAT) return { ok: false, errors: ['Bu dosya bu uygulamanın yedeği değil.'] };
-  if (o.version !== 1 && o.version !== 2) return { ok: false, errors: ['Yedek sürümü desteklenmiyor (' + o.version + '). Uygulamayı güncellemeniz gerekebilir.'] };
+  if (o.version !== 1 && o.version !== 2 && o.version !== 3) return { ok: false, errors: ['Yedek sürümü desteklenmiyor (' + o.version + '). Uygulamayı güncellemeniz gerekebilir.'] };
   var keys = ['classes', 'students', 'criteria', 'marks'];
   for (var k = 0; k < keys.length; k++) if (!Array.isArray(o[keys[k]])) return { ok: false, errors: ['"' + keys[k] + '" bölümü eksik veya bozuk.'] };
   var idRe = /^[A-Za-z0-9_.\-]{1,100}$/;
@@ -892,7 +1047,7 @@ function validateBackup(o) {
   Object.keys(seen).forEach(function (k) { marks.push(seen[k]); });
   // Sürüm 2: görüş/tutanaklar, ders programı, rapor bilgileri
   var notes = [], schedule = null, info = null, noteIds = {};
-  if (o.version === 2) {
+  if (o.version >= 2) {
     if (o.notes != null && !Array.isArray(o.notes)) fail('"notes" bölümü bozuk.');
     (Array.isArray(o.notes) ? o.notes : []).forEach(function (n, i) {
       if (!isObj(n) || !idRe.test(String(n.id)) || !studentIds[n.studentId] || !NOTE_TYPES[n.type] || !validDate(n.date) ||
@@ -912,12 +1067,26 @@ function validateBackup(o) {
       ['school', 'teacher', 'branch'].forEach(function (k) { if (typeof o.info[k] === 'string') info[k] = o.info[k].slice(0, 200); });
     }
   }
-  return { ok: errs.length === 0, errors: errs, data: { classes: classes, students: students, criteria: criteria, marks: marks, notes: notes, schedule: schedule, info: info }, exportedAt: o.exportedAt };
+  var photos = [], photoIds = {};
+  if (o.version >= 3) {
+    if (o.photos != null && !Array.isArray(o.photos)) fail('"photos" bölümü bozuk.');
+    (Array.isArray(o.photos) ? o.photos : []).forEach(function (p, i) {
+      if (!isObj(p) || !idRe.test(String(p.id)) || !noteIds[p.noteId] || typeof p.data !== 'string' ||
+          !/^data:image\/[a-z+.\-]+;base64,/i.test(p.data) || p.data.length > 30 * 1024 * 1024) { fail('Fotoğraf #' + (i + 1) + ' hatalı.'); return; }
+      if (photoIds[p.id]) { fail('Fotoğraf kimliği tekrarlanıyor: ' + p.id); return; }
+      photoIds[p.id] = true;
+      var note = notes.find(function (n) { return n.id === p.noteId; });
+      photos.push({ id: p.id, noteId: p.noteId, studentId: note.studentId, w: Number(p.w) || 0, h: Number(p.h) || 0,
+        created: typeof p.created === 'string' ? p.created : '', data: p.data });
+    });
+  }
+  return { ok: errs.length === 0, errors: errs, data: { classes: classes, students: students, criteria: criteria, marks: marks, notes: notes, photos: photos, schedule: schedule, info: info }, exportedAt: o.exportedAt };
 }
 function replaceAll(data) {
   return enqueue(function () {
-    return run(['classes', 'students', 'marks', 'notes', 'meta'], 'readwrite', function (t) {
-      ['classes', 'students', 'marks', 'notes'].forEach(function (n) { t.objectStore(n).clear(); });
+    return run(['classes', 'students', 'marks', 'notes', 'photos', 'meta'], 'readwrite', function (t) {
+      ['classes', 'students', 'marks', 'notes', 'photos'].forEach(function (n) { t.objectStore(n).clear(); });
+      (data.photos || []).forEach(function (x) { t.objectStore('photos').put(x); });
       data.classes.forEach(function (x) { t.objectStore('classes').put(x); });
       data.students.forEach(function (x) { t.objectStore('students').put(x); });
       data.marks.forEach(function (x) { t.objectStore('marks').put(x); });
@@ -931,7 +1100,7 @@ function replaceAll(data) {
       t.objectStore('meta').put({ key: 'criteria', value: data.criteria });
       t.objectStore('meta').put({ key: 'seeded', value: true });
     });
-  }).then(loadAll);
+  }).then(function () { photoUrls.forEach(function (u) { URL.revokeObjectURL(u); }); photoUrls.clear(); return loadAll(); });
 }
 function readFileText(file) {
   if (file.text) return file.text();
@@ -992,6 +1161,9 @@ var CH = {};
 A.tab = function (el) { S.tab = el.dataset.tab; S.profileId = null; render(false); window.scrollTo(0, 0); };
 A.selClass = function (el) { S.classId = el.dataset.id; S.editClassId = el.dataset.id; S.histCount = 20; render(false); };
 A.selEditClass = function (el) { S.editClassId = el.dataset.id; render(false); };
+A.selRepClass = function (el) { S.repClassId = el.dataset.id; S.repCount = 30; render(false); };
+A.selRepType = function (el) { S.repType = el.dataset.id; S.repCount = 30; render(false); };
+A.moreRep = function () { S.repCount += 30; render(true); };
 A.selCrit = function (el) { S.critId = el.dataset.id; S.histCount = 20; render(false); };
 A.moreHist = function () { S.histCount += 20; render(true); };
 A.prevDay = function () { S.date = addDays(S.date, -1); render(false); };
@@ -1016,6 +1188,7 @@ A.fillAll = function (el) {
   toast(n ? n + ' boş kutu ' + sym + ' yapıldı' : 'Boş kutu yok');
 };
 A.profile = function (el) { S.profileId = el.dataset.sid; render(false); window.scrollTo(0, 0); };
+A.profileFromModal = function (el) { closeModal(); S.profileId = el.dataset.sid; render(false); window.scrollTo(0, 0); };
 A.closeProfile = function () { S.profileId = null; render(false); };
 A.openDate = function (el) {
   var sid = el.dataset.sid;
@@ -1070,18 +1243,20 @@ A.deleteClass = function (el) {
   var keys = [];
   S.marks.forEach(function (m, k) { if (ids[m.studentId]) keys.push(k); });
   var nids = S.notes.filter(function (n) { return ids[n.studentId]; }).map(function (n) { return n.id; });
+  var pids = S.photos.filter(function (p) { return ids[p.studentId]; }).map(function (p) { return p.id; });
   return confirmBox({
     title: c.name + ' sınıfı silinsin mi?', ok: 'Evet, sil', danger: true,
     html: '<b>' + esc(c.name) + '</b> sınıfı, içindeki <b>' + studs.length + ' öğrenci</b>, bunlara ait <b>' + keys.length + ' işaretleme kaydı</b>' +
-      (nids.length ? ' ve <b>' + nids.length + ' görüş/tutanak</b>' : '') + ' ile birlikte kalıcı olarak silinecek. Bu işlem geri alınamaz. Emin değilseniz önce Yedek sekmesinden yedek alın.'
+      (nids.length ? ' ve <b>' + nids.length + ' görüş/tutanak</b>' + (pids.length ? ' (' + pids.length + ' fotoğraf)' : '') : '') + ' ile birlikte kalıcı olarak silinecek. Bu işlem geri alınamaz. Emin değilseniz önce Yedek sekmesinden yedek alın.'
   }).then(function (ok) {
     if (!ok) return;
     var newSch = JSON.parse(JSON.stringify(S.schedule));
     Object.keys(newSch.slots).forEach(function (k) { if (newSch.slots[k] === c.id) delete newSch.slots[k]; });
     return enqueue(function () {
-      return run(['classes', 'students', 'marks', 'notes', 'meta'], 'readwrite', function (t) {
+      return run(['classes', 'students', 'marks', 'notes', 'photos', 'meta'], 'readwrite', function (t) {
         keys.forEach(function (k) { t.objectStore('marks').delete(k); });
         nids.forEach(function (id) { t.objectStore('notes').delete(id); });
+        pids.forEach(function (id) { t.objectStore('photos').delete(id); });
         studs.forEach(function (s) { t.objectStore('students').delete(s.id); });
         t.objectStore('classes').delete(c.id);
         t.objectStore('meta').put({ key: 'schedule', value: newSch });
@@ -1089,6 +1264,7 @@ A.deleteClass = function (el) {
     }).then(function () {
       keys.forEach(function (k) { S.marks.delete(k); });
       S.notes = S.notes.filter(function (n) { return !ids[n.studentId]; });
+      S.photos = S.photos.filter(function (p) { return !ids[p.studentId]; }); pids.forEach(forgetPhotoUrl);
       S.schedule = newSch;
       S.students = S.students.filter(function (s) { return !ids[s.id]; });
       S.classes = S.classes.filter(function (x) { return x.id !== c.id; });
@@ -1170,20 +1346,23 @@ A.deleteStudent = function (el) {
   var keys = [];
   S.marks.forEach(function (m, k) { if (m.studentId === st.id) keys.push(k); });
   var nids = notesOf(st.id).map(function (n) { return n.id; });
+  var pids = S.photos.filter(function (p) { return p.studentId === st.id; }).map(function (p) { return p.id; });
   return confirmBox({
     title: 'Öğrenci silinsin mi?', ok: 'Evet, sil', danger: true,
-    html: '<b>' + esc(st.name) + '</b> ve ona ait <b>' + keys.length + ' işaretleme kaydı</b>' + (nids.length ? ' ile <b>' + nids.length + ' görüş/tutanak</b>' : '') + ' kalıcı olarak silinecek. Bu işlem geri alınamaz.'
+    html: '<b>' + esc(st.name) + '</b> ve ona ait <b>' + keys.length + ' işaretleme kaydı</b>' + (nids.length ? ' ile <b>' + nids.length + ' görüş/tutanak</b>' + (pids.length ? ' (' + pids.length + ' fotoğraf)' : '') : '') + ' kalıcı olarak silinecek. Bu işlem geri alınamaz.'
   }).then(function (ok) {
     if (!ok) return;
     return enqueue(function () {
-      return run(['students', 'marks', 'notes'], 'readwrite', function (t) {
+      return run(['students', 'marks', 'notes', 'photos'], 'readwrite', function (t) {
         keys.forEach(function (k) { t.objectStore('marks').delete(k); });
         nids.forEach(function (id) { t.objectStore('notes').delete(id); });
+        pids.forEach(function (id) { t.objectStore('photos').delete(id); });
         t.objectStore('students').delete(st.id);
       });
     }).then(function () {
       keys.forEach(function (k) { S.marks.delete(k); });
       S.notes = S.notes.filter(function (n) { return n.studentId !== st.id; });
+      S.photos = S.photos.filter(function (p) { return p.studentId !== st.id; }); pids.forEach(forgetPhotoUrl);
       S.students = S.students.filter(function (x) { return x.id !== st.id; });
       if (S.profileId === st.id) S.profileId = null;
       render(true); toast('Öğrenci silindi');
@@ -1259,15 +1438,18 @@ function noteFields(n, type) {
       options: NOTE_ORDER.map(function (k) { return { value: k, label: NOTE_TYPES[k].label }; }) },
     { name: 'date', label: 'Tarih', type: 'date', value: n ? n.date : today() },
     { name: 'title', label: 'Konu / başlık (isteğe bağlı)', value: n ? n.title : '' },
-    { name: 'text', label: 'Metin', type: 'textarea', rows: 14, value: n ? n.text : NOTE_TYPES[type].tpl },
+    { name: 'text', label: (!n && type === 'mektup') ? 'Açıklama (isteğe bağlı; örn. kimden kime, ne hakkında)' : 'Metin', type: 'textarea', rows: (!n && type === 'mektup') ? 4 : 14, value: n ? n.text : NOTE_TYPES[type].tpl },
     { name: 'participants', label: 'İmza atacaklar (her satıra bir kişi, örn. "Ayşe Kaya, Müdür Yardımcısı")', type: 'textarea', rows: 3,
       value: n ? n.participants : (type === 'veli' ? teacherLine() + '\nVeli' : teacherLine()),
       hint: 'Yazdırırken kâğıdın altında imza yeri olarak çıkar.' }
-  ];
+  ].concat(n ? [] : [{ name: 'photos', type: 'photos', label: '📷 Fotoğraf ekle (mektup, belge, dilekçe… isteğe bağlı)',
+    hint: 'Tablette kamerayla çekebilir ya da galeriden birden fazla fotoğraf seçebilirsiniz. Sonradan da ekleyebilirsiniz.' }]);
 }
 function noteValidate(v) {
   if (!validDate(v.date)) return 'Geçerli bir tarih seçin.';
-  if (!v.text.trim()) return 'Metin boş olamaz.';
+  var hasPhotos = v.photos && v.photos.length;
+  if (!v.text.trim() && !hasPhotos) return v.type === 'mektup' ? 'Bir fotoğraf seçin ya da açıklama yazın.' : 'Metin boş olamaz.';
+  if (hasPhotos && v.photos.length > MAX_PHOTOS) return 'Bir kayda en fazla ' + MAX_PHOTOS + ' fotoğraf eklenebilir.';
   if (v.text.length > 20000) return 'Metin çok uzun (en fazla 20.000 karakter).';
   if (v.title.length > 200) return 'Başlık çok uzun.';
   if (v.participants.length > 1000) return 'İmza listesi çok uzun.';
@@ -1281,15 +1463,27 @@ A.addNote = function (el) {
     fields: noteFields(null, type), validate: noteValidate }).then(function (v) {
     if (!v) return;
     var now = new Date().toISOString();
-    var rec = { id: uid('n'), studentId: st.id, type: v.type, date: v.date, title: v.title.trim(), text: v.text, participants: v.participants.trim(), created: now, updated: now };
-    return putRecord('notes', rec).then(function () { S.notes.push(rec); render(true); toast('Kaydedildi'); });
+    var rec = { id: uid('n'), studentId: st.id, type: v.type, date: v.date, title: v.title.trim(), text: v.text.trim() ? v.text : '', participants: v.participants.trim(), created: now, updated: now };
+    if (v.photos && v.photos.length) toast('Fotoğraflar hazırlanıyor…');
+    return makePhotoRecords(v.photos, rec).then(function (photos) {
+      return enqueue(function () {
+        return run(['notes', 'photos'], 'readwrite', function (t) {
+          t.objectStore('notes').put(rec);
+          photos.forEach(function (p) { t.objectStore('photos').put(p); });
+        });
+      }).then(function () {
+        S.notes.push(rec); photos.forEach(function (p) { S.photos.push(p); });
+        render(true); toast(photos.length ? 'Kaydedildi (' + photos.length + ' fotoğraf)' : 'Kaydedildi');
+      });
+    });
   });
 };
 A.editNote = function (el) {
   var n = findNote(el.dataset.id);
   if (!n) return;
   var st = studentById(n.studentId);
-  return formBox({ title: (st ? st.name + ' · ' : '') + 'düzenle', wide: true, guard: true, fields: noteFields(n), validate: noteValidate }).then(function (v) {
+  return formBox({ title: (st ? st.name + ' · ' : '') + 'düzenle', wide: true, guard: true, fields: noteFields(n),
+    validate: function (v) { v.photos = photosOf(n.id); return noteValidate(v); } }).then(function (v) {
     if (!v) return;
     var rec = { id: n.id, studentId: n.studentId, type: v.type, date: v.date, title: v.title.trim(), text: v.text, participants: v.participants.trim(), created: n.created, updated: new Date().toISOString() };
     return putRecord('notes', rec).then(function () {
@@ -1302,20 +1496,82 @@ A.viewNote = function (el) {
   var n = findNote(el.dataset.id);
   if (!n) return;
   modal('<h2>' + esc(noteType(n.type).label) + ' · ' + esc(fmtDot(n.date)) + '</h2>' + (n.title ? '<p><b>' + esc(n.title) + '</b></p>' : '') +
-    '<div class="notefull">' + nl2br(n.text) + '</div>' +
+    (n.text ? '<div class="notefull">' + nl2br(n.text) + '</div>' : '') + thumbsHtml(n.id) +
     (noteParticipants(n).length ? '<p class="muted small">İmza: ' + esc(noteParticipants(n).join(' · ')) + '</p>' : '') +
-    '<div class="btnrow"><button class="btn" data-mclose="0">Kapat</button><button class="btn" data-action="printNote" data-id="' + esc(n.id) + '">🖨 Yazdır</button>' +
+    '<div class="btnrow"><button class="btn" data-mclose="0">Kapat</button>' +
+    (S.profileId !== n.studentId ? '<button class="btn" data-action="profileFromModal" data-sid="' + esc(n.studentId) + '">Öğrenci profili</button>' : '') +
+    '<button class="btn" data-action="printNote" data-id="' + esc(n.id) + '">🖨 Yazdır</button>' +
     '<button class="btn primary" data-action="editNote" data-id="' + esc(n.id) + '">Düzenle</button></div>', true);
 };
 A.deleteNote = function (el) {
   var n = findNote(el.dataset.id);
   if (!n) return;
   return confirmBox({ title: 'Silinsin mi?', ok: 'Evet, sil', danger: true,
-    html: '<b>' + esc(noteType(n.type).label) + '</b> (' + esc(fmtDot(n.date)) + (n.title ? ', ' + esc(n.title) : '') + ') kalıcı olarak silinecek. Bu işlem geri alınamaz.' }).then(function (ok) {
+    html: '<b>' + esc(noteType(n.type).label) + '</b> (' + esc(fmtDot(n.date)) + (n.title ? ', ' + esc(n.title) : '') + ')' +
+      (photosOf(n.id).length ? ' ve ' + photosOf(n.id).length + ' fotoğrafı' : '') + ' kalıcı olarak silinecek. Bu işlem geri alınamaz.' }).then(function (ok) {
     if (!ok) return;
-    return enqueue(function () { return run(['notes'], 'readwrite', function (t) { t.objectStore('notes').delete(n.id); }); }).then(function () {
+    var pids = photosOf(n.id).map(function (p) { return p.id; });
+    return enqueue(function () { return run(['notes', 'photos'], 'readwrite', function (t) {
+      t.objectStore('notes').delete(n.id);
+      pids.forEach(function (id) { t.objectStore('photos').delete(id); });
+    }); }).then(function () {
       S.notes = S.notes.filter(function (x) { return x.id !== n.id; });
+      S.photos = S.photos.filter(function (x) { return x.noteId !== n.id; });
+      pids.forEach(forgetPhotoUrl);
       render(true); toast('Silindi');
+    });
+  });
+};
+function findPhoto(id) { return S.photos.find(function (p) { return p.id === id; }); }
+A.viewPhoto = function (el) {
+  var ph = findPhoto(el.dataset.id);
+  if (!ph) return;
+  var all = photosOf(ph.noteId), i = all.indexOf(ph);
+  modal('<div class="viewer"><img src="' + photoUrl(ph) + '" alt=""></div>' +
+    '<p class="muted small" style="text-align:center">' + (i + 1) + ' / ' + all.length + '</p>' +
+    '<div class="btnrow" style="justify-content:space-between">' +
+    '<div class="btnrow" style="margin:0">' +
+    (all.length > 1 ? '<button class="btn" data-action="viewPhoto" data-id="' + esc(all[(i - 1 + all.length) % all.length].id) + '">◀</button><button class="btn" data-action="viewPhoto" data-id="' + esc(all[(i + 1) % all.length].id) + '">▶</button>' : '') +
+    '<button class="btn" data-action="rotatePhoto" data-id="' + esc(ph.id) + '">↻ Döndür</button>' +
+    '<button class="btn" data-action="deletePhoto" data-id="' + esc(ph.id) + '">Sil</button></div>' +
+    '<button class="btn primary" data-mclose="0">Kapat</button></div>', true);
+};
+A.rotatePhoto = function (el) {
+  var ph = findPhoto(el.dataset.id);
+  if (!ph) return;
+  return processImage(ph.blob, 90).then(function (r) {
+    var rec = { id: ph.id, noteId: ph.noteId, studentId: ph.studentId, blob: r.blob, type: 'image/jpeg', w: r.w, h: r.h, created: ph.created };
+    return putRecord('photos', rec).then(function () {
+      forgetPhotoUrl(ph.id);
+      S.photos = S.photos.map(function (x) { return x.id === rec.id ? rec : x; });
+      render(true);
+      A.viewPhoto({ dataset: { id: rec.id } });
+    });
+  });
+};
+A.deletePhoto = function (el) {
+  var ph = findPhoto(el.dataset.id);
+  if (!ph) return;
+  return confirmBox({ title: 'Fotoğraf silinsin mi?', ok: 'Evet, sil', danger: true, text: 'Bu fotoğraf kalıcı olarak silinecek. Kaydın yazısı kalır.' }).then(function (ok) {
+    if (!ok) return;
+    return enqueue(function () { return run(['photos'], 'readwrite', function (t) { t.objectStore('photos').delete(ph.id); }); }).then(function () {
+      S.photos = S.photos.filter(function (x) { return x.id !== ph.id; });
+      forgetPhotoUrl(ph.id);
+      render(true); toast('Fotoğraf silindi');
+    });
+  });
+};
+CH.addPhotos = function (el) {
+  var n = findNote(el.dataset.id), files = Array.prototype.slice.call(el.files || []);
+  el.value = '';
+  if (!n || !files.length) return;
+  if (photosOf(n.id).length + files.length > MAX_PHOTOS) { toast('Bir kayda en fazla ' + MAX_PHOTOS + ' fotoğraf eklenebilir.', true); return; }
+  toast('Fotoğraflar hazırlanıyor…');
+  return makePhotoRecords(files, n).then(function (photos) {
+    if (!photos.length) { toast('Seçilen dosyalarda resim bulunamadı.', true); return; }
+    return enqueue(function () { return run(['photos'], 'readwrite', function (t) { photos.forEach(function (p) { t.objectStore('photos').put(p); }); }); }).then(function () {
+      photos.forEach(function (p) { S.photos.push(p); });
+      render(true); toast(photos.length + ' fotoğraf eklendi');
     });
   });
 };
@@ -1337,6 +1593,8 @@ function rangeFields(withNotes) {
   if (withNotes) {
     f.push({ name: 'notes', label: 'Görüş ve tutanaklar', type: 'select', value: 'all', options: [
       { value: 'all', label: 'Hepsini ekle' }, { value: 'some', label: 'Yalnızca öğretmen görüşü ve raporlar' }, { value: 'none', label: 'Ekleme' }] });
+    f.push({ name: 'photos', label: 'Fotoğraf ekleri (mektup, belge)', type: 'select', value: 'no', options: [
+      { value: 'no', label: 'Ekleme (yalnızca sayısı yazılır)' }, { value: 'yes', label: 'Ekle' }] });
     f.push({ name: 'detail', label: 'Gün gün işaretleme tablosu', type: 'select', value: 'no', options: [
       { value: 'no', label: 'Ekleme' }, { value: 'yes', label: 'Ekle' }] });
   }
@@ -1359,6 +1617,10 @@ A.printStudent = function (el) {
   if (!st) return;
   return formBox({ title: st.name + ' · öğrenci raporu', ok: 'Yazdır', fields: rangeFields(true), validate: rangeValidate }).then(function (v) {
     if (!v) return;
+    printDoc('Ogrenci raporu - ' + st.name, studentReportHtml(st, v));
+  });
+};
+function studentReportHtml(st, v) {
     var I = S.info || {}, sum = studentSummary(st.id, v.from, v.to);
     var h = '<div class="p-doc">' + printHeader('ÖĞRENCİ GELİŞİM RAPORU', schoolYearLabel() + ' Eğitim-Öğretim Yılı');
     h += '<table class="p-info"><tr><th>Adı soyadı</th><td>' + esc(st.name) + '</td><th>Sınıfı / No</th><td>' + esc(className(st.classId)) + (st.no ? ' / ' + esc(st.no) : '') + '</td></tr>' +
@@ -1373,7 +1635,7 @@ A.printStudent = function (el) {
     h += '<h3>Haftalık gelişim</h3>' + chartBlock(weeklySeries(st.id, v.from, v.to, 30));
     if (v.notes !== 'none') {
       var ns = notesOf(st.id).filter(function (n) { return inRange(n.date, v.from, v.to) && (v.notes === 'all' || n.type === 'gorus' || n.type === 'rapor'); }).reverse();
-      h += '<h3>Görüş ve değerlendirmeler</h3>' + (ns.length ? ns.map(function (n) { return noteHtml(n, st, false); }).join('') : '<p>Bu dönemde kayıt yok.</p>');
+      h += '<h3>Görüş ve değerlendirmeler</h3>' + (ns.length ? ns.map(function (n) { return noteHtml(n, st, false, v.photos === 'yes'); }).join('') : '<p>Bu dönemde kayıt yok.</p>');
     }
     if (v.detail === 'yes') {
       var ds = {};
@@ -1388,11 +1650,20 @@ A.printStudent = function (el) {
       }
     }
     h += '<p class="p-date">Düzenlenme tarihi: ' + esc(fmtDot(today())) + '</p>' + signBlock() + '</div>';
-    printDoc('Ogrenci raporu - ' + st.name, h);
+    return h;
+}
+/* Sınıftaki herkesin öğrenci raporunu tek seferde (her öğrenci yeni sayfada) yazdırır */
+A.printClassStudents = function (el) {
+  var cid = (el && el.dataset.id) || S.classId, studs = studentsOf(cid);
+  if (!studs.length) { toast('Bu sınıfta öğrenci yok.', true); return; }
+  return formBox({ title: className(cid) + ' · tüm öğrenci raporları (' + studs.length + ' öğrenci)', ok: 'Yazdır', fields: rangeFields(true), validate: rangeValidate }).then(function (v) {
+    if (!v) return;
+    var h = studs.map(function (st, i) { return '<div class="' + (i ? 'p-break' : '') + '">' + studentReportHtml(st, v) + '</div>'; }).join('');
+    printDoc('Ogrenci raporlari - ' + className(cid), h);
   });
 };
-A.printClass = function () {
-  var cid = S.classId, studs = studentsOf(cid);
+A.printClass = function (el) {
+  var cid = (el && el.dataset.id) || S.classId, studs = studentsOf(cid);
   if (!studs.length) return;
   return formBox({ title: className(cid) + ' · sınıf raporu', ok: 'Yazdır', fields: rangeFields(false), validate: rangeValidate }).then(function (v) {
     if (!v) return;
@@ -1492,18 +1763,21 @@ A.openLesson = function (el) { S.classId = el.dataset.id; S.editClassId = el.dat
 A.reloadApp = function () { location.reload(); };
 
 A.exportBackup = function () {
-  var data = buildBackup();
+  if (S.photos.length) toast('Yedek hazırlanıyor (' + S.photos.length + ' fotoğraf)…');
   var name = backupFileName();
-  downloadText(name, JSON.stringify(data, null, 1));
-  return markBackupDone().then(function () {
+  return buildBackup().then(function (data) {
+    downloadText(name, JSON.stringify(data));
+    return markBackupDone();
+  }).then(function () {
     render(true);
     toast('İndirme başlatıldı: ' + name);
   });
 };
 A.shareBackup = function () {
-  var data = buildBackup();
-  var file = new File([JSON.stringify(data, null, 1)], backupFileName(), { type: 'application/json' });
-  return navigator.share({ files: [file], title: 'Öğretmen Takip yedeği' }).then(function () {
+  return buildBackup().then(function (data) {
+    var file = new File([JSON.stringify(data)], backupFileName(), { type: 'application/json' });
+    return navigator.share({ files: [file], title: 'Öğretmen Takip yedeği' });
+  }).then(function () {
     return markBackupDone().then(function () { render(true); toast('Yedek gönderildi'); });
   }).catch(function (e) {
     if (e && e.name === 'AbortError') return;
@@ -1514,7 +1788,7 @@ CH.restoreFile = function (el) {
   var file = el.files && el.files[0];
   el.value = '';
   if (!file) return;
-  if (file.size > 60 * 1024 * 1024) { toast('Dosya çok büyük.', true); return; }
+  if (file.size > 800 * 1024 * 1024) { toast('Dosya çok büyük.', true); return; }
   return readFileText(file).then(function (text) {
     var obj;
     try { obj = JSON.parse(text); } catch (e) { return confirmBox({ title: 'Dosya okunamadı', ok: 'Tamam', html: 'Bu dosya geçerli bir JSON dosyası değil. Hiçbir veri değiştirilmedi.' }); }
@@ -1526,13 +1800,18 @@ CH.restoreFile = function (el) {
     var hasCurrent = S.students.length > 0 || S.marks.size > 0 || S.classes.length > 0;
     return confirmBox({
       title: 'Yedek geri yüklensin mi?', ok: 'Evet, geri yükle', danger: true,
-      html: 'Yedek tarihi: <b>' + esc(r.exportedAt ? fmtDateTime(r.exportedAt) : 'bilinmiyor') + '</b><br>İçerik: <b>' + d.classes.length + '</b> sınıf, <b>' + d.students.length + '</b> öğrenci, <b>' + d.marks.length + '</b> işaretleme, <b>' + d.notes.length + '</b> görüş/tutanak.' +
+      html: 'Yedek tarihi: <b>' + esc(r.exportedAt ? fmtDateTime(r.exportedAt) : 'bilinmiyor') + '</b><br>İçerik: <b>' + d.classes.length + '</b> sınıf, <b>' + d.students.length + '</b> öğrenci, <b>' + d.marks.length + '</b> işaretleme, <b>' + d.notes.length + '</b> görüş/tutanak, <b>' + d.photos.length + '</b> fotoğraf.' +
         (obj.version === 1 && S.notes.length ? '<div class="warn">Bu yedek eski sürümden alınmış, içinde görüş/tutanak yok. Şu anki görüş/tutanaklarınız da silinecek (güvenlik yedeğinde kalır).</div>' : '') +
         '<div class="warn">Şu an uygulamadaki <b>tüm veriler silinip</b> bu yedekle <b>değiştirilecek</b>.' + (hasCurrent ? ' Önce mevcut verileriniz için bir güvenlik yedeği indirilecek.' : '') + '</div>'
     }).then(function (ok) {
       if (!ok) return;
-      if (hasCurrent) downloadText('ogretmen-takip-geri-yukleme-oncesi-' + backupFileName().replace('ogretmen-takip-yedek-', ''), JSON.stringify(buildBackup(), null, 1));
-      return replaceAll(d).then(function () {
+      try {
+        d.photos = d.photos.map(function (p) { return { id: p.id, noteId: p.noteId, studentId: p.studentId, blob: dataUrlToBlob(p.data), type: 'image/jpeg', w: p.w, h: p.h, created: p.created }; });
+      } catch (e) { return confirmBox({ title: 'Yedek dosyası hatalı', ok: 'Tamam', text: 'Fotoğraflar okunamadı. Hiçbir veri değiştirilmedi.' }); }
+      var safety = hasCurrent ? buildBackup().then(function (cur) {
+        downloadText('ogretmen-takip-geri-yukleme-oncesi-' + backupFileName().replace('ogretmen-takip-yedek-', ''), JSON.stringify(cur));
+      }) : Promise.resolve();
+      return safety.then(function () { return replaceAll(d); }).then(function () {
         S.profileId = null; S.classId = null; S.editClassId = null; S.critId = null;
         render(false);
         toast('Geri yüklendi: ' + d.classes.length + ' sınıf, ' + d.students.length + ' öğrenci, ' + d.marks.length + ' kayıt');
@@ -1577,7 +1856,7 @@ document.addEventListener('submit', function (e) {
   var vals = {};
   pending.fields.forEach(function (f) {
     var inp = e.target.elements[f.name];
-    vals[f.name] = inp ? inp.value : '';
+    vals[f.name] = inp ? (f.type === 'photos' ? Array.prototype.slice.call(inp.files || []) : inp.value) : (f.type === 'photos' ? [] : '');
   });
   var msg = pending.validate ? pending.validate(vals) : null;
   if (msg) { var er = $('#merr'); if (er) { er.textContent = msg; er.hidden = false; } return; }
@@ -1623,7 +1902,7 @@ function init() {
   }).catch(function (e) { fatal(e && e.message ? e.message : String(e)); });
 }
 
-window.OgretmenTakip = { validateBackup: validateBackup, buildBackup: buildBackup, state: S, version: APP_VERSION, currentLesson: currentLesson, weeklySeries: weeklySeries };
+window.OgretmenTakip = { dataUrlToBlob: dataUrlToBlob, validateBackup: validateBackup, buildBackup: buildBackup, state: S, version: APP_VERSION, currentLesson: currentLesson, weeklySeries: weeklySeries };
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 
