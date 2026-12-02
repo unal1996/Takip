@@ -85,3 +85,66 @@ thead th.corner{left:0;z-index:3}
 ul.plain{margin:6px 0;padding-left:20px}
 ul.plain li{margin:4px 0}
 @media (max-width:700px){ body{font-size:17px} .tab{padding:0 12px} }
+
+/* ---------- 1.1.0: görüş/tutanak, grafik, program, yazdırma ---------- */
+.dialog.wide{max-width:900px}
+.field small{display:block;margin-top:4px;font-size:14px}
+.field textarea{line-height:1.45;resize:vertical}
+.hint{background:var(--pt-bg);color:#123f86;border:1px solid #a9c4f5;border-radius:12px;padding:8px 12px;margin:4px 0 10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.note{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:10px 0;background:#fbfcfe}
+.notehead{font-size:16px;margin-bottom:4px}
+.notebody{font-size:16px;white-space:normal;color:#2a3442}
+.notefull{white-space:normal;line-height:1.5;max-height:60vh;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#fbfcfe}
+.ntype{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;font-weight:600;background:var(--none-bg);color:var(--ink)}
+.ntype.t-gorus{background:var(--pt-bg);color:var(--pt)}
+.ntype.t-gozlem{background:#e8f6f6;color:#0f6e6e}
+.ntype.t-veli{background:#f1e8fb;color:#6a2fb0}
+.ntype.t-tutanak{background:var(--bad-bg);color:var(--bad)}
+.ntype.t-rapor{background:var(--ok-bg);color:var(--ok)}
+.chartwrap{width:100%;overflow:hidden}
+svg.chart{width:100%;height:auto;display:block}
+.chartlegend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:15px;margin-top:4px}
+.chartlegend .lg i{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:6px;vertical-align:-2px}
+.prog table th.ptime{text-align:left;white-space:nowrap;background:#f7f9fc;min-width:100px;font-weight:400}
+.prog th.today,.prog td.today{background:#f1f6ff}
+.slot{width:100%;min-width:90px;min-height:52px;border:2px dashed var(--line);border-radius:10px;background:#fff;color:var(--muted);font-size:18px}
+.slot.filled{border-style:solid;border-color:#a9c4f5;background:var(--pt-bg);color:var(--pt);font-weight:700}
+.slot.now{border-color:var(--ok);background:var(--ok-bg);color:var(--ok);box-shadow:0 0 0 2px var(--ok) inset}
+
+/* Yazdırma: ekranda gizli, kâğıtta yalnızca rapor görünür */
+#print-root{display:none}
+@media print{
+  html,body{background:#fff}
+  #app,#modal-root,#toast,#banner{display:none!important}
+  #print-root{display:block;color:#000;font-size:11pt;line-height:1.4;font-family:"Times New Roman",Times,serif}
+  .p-doc h3{font-size:12pt;margin:14px 0 6px;border-bottom:1px solid #000;padding-bottom:2px;break-after:avoid}
+  .p-head{text-align:center;margin-bottom:12px}
+  .p-school{font-size:12pt;font-weight:bold;text-transform:uppercase}
+  .p-title{font-size:14pt;font-weight:bold;margin-top:4px}
+  .p-sub{font-size:10.5pt;margin-top:2px}
+  .p-info,.p-table{width:100%;border-collapse:collapse;margin:6px 0}
+  .p-info th,.p-info td,.p-table th,.p-table td{border:1px solid #000;padding:4px 6px;font-size:10.5pt;background:#fff!important;position:static!important;text-align:center}
+  .p-info th{text-align:left;width:18%;font-weight:bold}
+  .p-info td{text-align:left}
+  .p-table thead th{font-weight:bold;background:#eee!important}
+  .p-table td.l{text-align:left}
+  .p-table tr{break-inside:avoid}
+  .p-total td{font-weight:bold;border-top:2px solid #000}
+  .p-cnt{font-size:8.5pt;color:#333}
+  .p-class td,.p-class th{padding:3px 4px}
+  .p-note-s{font-size:9pt;color:#333;margin:2px 0 8px}
+  .p-text{white-space:normal;margin:10px 0;line-height:1.55;text-align:justify}
+  .p-note{border:1px solid #999;padding:6px 8px;margin:6px 0;break-inside:avoid}
+  .p-notehead{font-size:10.5pt;margin-bottom:2px}
+  .p-note .p-text{margin:2px 0}
+  .p-date{margin-top:16px;text-align:right}
+  .p-signs{display:flex;flex-wrap:wrap;justify-content:space-around;gap:24px 40px;margin-top:30px;break-inside:avoid}
+  .p-sign{text-align:center;min-width:180px}
+  .p-signname{min-height:2.8em}
+  .p-signline{margin-top:28px;border-top:1px dotted #000;padding-top:2px;font-size:10pt}
+  .chartwrap{break-inside:avoid}
+  svg.chart{max-height:75mm}
+  .chartlegend{font-size:9.5pt}
+  .chartlegend .lg i{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  svg.chart{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
